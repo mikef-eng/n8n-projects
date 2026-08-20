@@ -1,0 +1,1915 @@
+{
+  "name": "Web3 Bug Bounty Scanner",
+  "nodes": [
+    {
+      "id": "b4cbd15f-a6c3-4e31-a91b-181e64099063",
+      "name": "Setup Notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -480,
+        -420
+      ],
+      "parameters": {
+        "content": "## Setup checklist\n\n1. Start the Supabase stack in `web3-bounty-scanner/` (`sh scripts/generate-keys.sh` then `docker compose up -d`).\n2. Postgres credential **Supabase Bounty DB** → `host.docker.internal:5432` (see README).\n3. GitHub credential **GitHub - Bounty Scanner** (PAT, no special scopes) on the HTTP Request search nodes. Also set `GITHUB_TOKEN` in the root `.env` — Code nodes still read it via `$env.GITHUB_TOKEN`.\n4. Ollama credential **Ollama account** pointing at `http://172.18.0.1:11434` (the `ollama-proxy`). Model follows `$env.N8N_INSTANCE_AI_MODEL`.\n5. `N8N_BLOCK_ENV_ACCESS_IN_NODE=false` on the n8n service (already in `compose.yml`). Recreate the container after changing env.\n6. Discovery: bounty-first GitHub search (repo + SECURITY.md code search) → cheap web3/vendor filter → **Text Classifier reviews every remaining repo** → Information Extractor → insert. Repos that say they have no bounty (e.g. tock/tock) are stored as `status=rejected` and skipped next run.\n7. Use **Run Discovery Now** or **Run Master Rescan Now** to test.",
+        "height": 460,
+        "width": 420,
+        "color": 4
+      }
+    },
+    {
+      "id": "37658de7-7a24-45cc-84bc-1bd88207c33b",
+      "name": "TODO - Future Automation",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -480,
+        80
+      ],
+      "parameters": {
+        "content": "## TODO (not built yet, deliberately deferred)\n\n- **Automate pulling/cloning** cataloged repos for local analysis.\n- **Automate security scanning** of pulled code (SAST + dependency audit).\n- **Honeypot defenses before running anything from a pulled repo:**\n  - Never run `npm install` / build / CI scripts on the host.\n  - Do all cloning + dependency install + scanning inside the existing `sandbox-runner-1` Docker-in-Docker sandbox from the root `compose.yml`, with no network egress beyond package registries.\n  - Statically diff `package.json` / lockfiles for typosquatting and unexpected install/postinstall scripts *before* allowing install.\n  - Disable/ignore repo-provided GitHub Actions entirely.\n  - Pin and checksum-verify dependencies.\n  - Flag forks / renamed default branches / recently-transferred repos for manual review before any automated action.",
+        "height": 460,
+        "width": 420,
+        "color": 3
+      }
+    },
+    {
+      "id": "1dc4718a-ee44-4d22-badb-9ec471e23dec",
+      "name": "Daily: Discover New Repos",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -40,
+        -420
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 3,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "89d43d00-ced7-4156-851a-fd6e7da78886",
+      "name": "Get Known Repo IDs",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        220,
+        -420
+      ],
+      "alwaysOutputData": true,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT COALESCE(json_agg(github_id), '[]'::json) AS known_ids FROM repos;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "yltczcSUFFbewirk",
+          "name": "Supabase Bounty DB"
+        }
+      }
+    },
+    {
+      "id": "37d74c48-3365-43ae-8898-de6f77182683",
+      "name": "Summarize Discovery Run",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1460,
+        -760
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const sqlLit = (v) => {\n  if (v === null || v === undefined) return 'NULL';\n  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'NULL';\n  if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';\n  if (Array.isArray(v)) {\n    return `ARRAY[${v.map((x) => sqlLit(String(x))).join(',')}]::text[]`;\n  }\n  // n8n/node-pg treats $123 as a bind placeholder even inside quotes.\n  const s = String(v).replace(/\\0/g, '').replace(/'/g, \"''\").replace(/\\$(\\d)/g, \"' || chr(36) || '$1\");\n  return `'${s}'`;\n};\n\nconst count = $input.all().length;\nconst sql = `INSERT INTO scan_runs (run_type, started_at, finished_at, repos_discovered, repos_updated, status) VALUES ('incremental', now(), now(), ${sqlLit(count)}, 0, 'success');`;\nreturn [{ json: { sql } }];"
+      }
+    },
+    {
+      "id": "1ce96e44-ba67-4ea4-bda7-8a8c2222906a",
+      "name": "Log Discovery Scan Run",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1680,
+        -760
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "yltczcSUFFbewirk",
+          "name": "Supabase Bounty DB"
+        }
+      }
+    },
+    {
+      "id": "2457764d-4228-4d4f-bbc1-c099a5f415db",
+      "name": "Insert Repo",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2500,
+        -520
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.insert_repo_sql }}",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "yltczcSUFFbewirk",
+          "name": "Supabase Bounty DB"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "15f82357-2162-4cac-9aca-0d5ed0daf1de",
+      "name": "Build Bounty Program SQL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2700,
+        -520
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const sqlLit = (v) => {\n  if (v === null || v === undefined) return 'NULL';\n  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'NULL';\n  if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';\n  if (Array.isArray(v)) {\n    return `ARRAY[${v.map((x) => sqlLit(String(x))).join(',')}]::text[]`;\n  }\n  // n8n/node-pg treats $123 as a bind placeholder even inside quotes.\n  const s = String(v).replace(/\\0/g, '').replace(/'/g, \"''\").replace(/\\$(\\d)/g, \"' || chr(36) || '$1\");\n  return `'${s}'`;\n};\n\nconst src = $('Assemble Bounty Record').item.json;\nconst repoId = $json.repo_id;\n\nconst sql = `\nINSERT INTO bounty_programs (repo_id, platform, program_url, source_file_path, source_content_hash, title, summary, scope_summary, contact, currency, min_reward_usd, max_reward_usd, kyc_required, parsed_by, parse_confidence, needs_review, raw_content, first_seen_at, last_verified_at, last_updated_at)\nVALUES (${sqlLit(repoId)}, ${sqlLit(src.platform)}, ${sqlLit(src.program_url)}, ${sqlLit(src.source_file_path)}, ${sqlLit(src.source_content_hash)}, ${sqlLit(src.title)}, ${sqlLit(src.summary)}, ${sqlLit(src.scope_summary)}, ${sqlLit(src.contact)}, ${sqlLit(src.currency)}, ${sqlLit(src.min_reward_usd)}, ${sqlLit(src.max_reward_usd)}, ${sqlLit(src.kyc_required)}, 'llm', ${sqlLit(src.parse_confidence)}, ${sqlLit(src.needs_review)}, ${sqlLit(src.raw_content)}, now(), now(), now())\nON CONFLICT (repo_id, source_file_path) DO UPDATE SET\n  source_content_hash = EXCLUDED.source_content_hash,\n  raw_content = EXCLUDED.raw_content,\n  title = EXCLUDED.title,\n  summary = EXCLUDED.summary,\n  scope_summary = EXCLUDED.scope_summary,\n  min_reward_usd = EXCLUDED.min_reward_usd,\n  max_reward_usd = EXCLUDED.max_reward_usd,\n  needs_review = EXCLUDED.needs_review,\n  last_verified_at = now(),\n  last_updated_at = now()\nRETURNING id AS bounty_program_id;`;\n\nreturn { json: { sql } };"
+      }
+    },
+    {
+      "id": "d9133ee5-3b6d-4e62-8364-682373cb3986",
+      "name": "Insert Bounty Program",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2900,
+        -520
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "yltczcSUFFbewirk",
+          "name": "Supabase Bounty DB"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "7fc0854f-2187-4d26-8bd5-bba67b4fed35",
+      "name": "Prepare Reward Tiers",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3100,
+        -520
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "return {\n  json: {\n    bounty_program_id: $json.bounty_program_id,\n    tiers: $('Assemble Bounty Record').item.json.tiers || [],\n  },\n};"
+      }
+    },
+    {
+      "id": "7f9c4b2f-11b9-4855-85d5-9099cb4c7150",
+      "name": "Split Out Reward Tiers",
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [
+        3300,
+        -520
+      ],
+      "parameters": {
+        "fieldToSplitOut": "tiers",
+        "options": {
+          "destinationFieldName": "tier"
+        }
+      },
+      "disabled": true
+    },
+    {
+      "id": "0d057f94-9f6a-4b8f-a817-9b174ab75548",
+      "name": "Build Reward Tier SQL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3500,
+        -520
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const sqlLit = (v) => {\n  if (v === null || v === undefined) return 'NULL';\n  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'NULL';\n  if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';\n  if (Array.isArray(v)) {\n    return `ARRAY[${v.map((x) => sqlLit(String(x))).join(',')}]::text[]`;\n  }\n  // n8n/node-pg treats $123 as a bind placeholder even inside quotes.\n  const s = String(v).replace(/\\0/g, '').replace(/'/g, \"''\").replace(/\\$(\\d)/g, \"' || chr(36) || '$1\");\n  return `'${s}'`;\n};\n\nconst bountyProgramId = $json.bounty_program_id;\nconst rawTiers = $json.tiers || ($json.tier ? [$json.tier] : []);\nconst tiers = (Array.isArray(rawTiers) ? rawTiers : []).filter(\n  (t) => t && (t.severity || t.reward_min != null || t.reward_max != null)\n);\n\n// Always return one row so an empty tier list cannot stall the workflow\n// the way Split Out does on an empty array.\nif (!bountyProgramId || !tiers.length) {\n  return { json: { sql: 'SELECT 0 AS inserted_tiers;' } };\n}\n\nconst values = tiers.map((t) =>\n  `(${sqlLit(bountyProgramId)}, ${sqlLit(t.severity || 'unspecified')}, ${sqlLit(t.reward_min != null ? t.reward_min : null)}, ${sqlLit(t.reward_max != null ? t.reward_max : null)}, ${sqlLit(t.currency || 'USD')}, ${sqlLit(t.notes != null ? t.notes : null)})`\n).join(',\\n');\n\nconst sql = `INSERT INTO bounty_reward_tiers (bounty_program_id, severity, reward_min, reward_max, currency, notes)\nVALUES ${values}\nRETURNING id;`;\n\nreturn { json: { sql } };"
+      }
+    },
+    {
+      "id": "469916c9-408e-4d30-b709-7ad34d5011d2",
+      "name": "Insert Reward Tier",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        3700,
+        -520
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "yltczcSUFFbewirk",
+          "name": "Supabase Bounty DB"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "ff2ae3fd-e0b5-4a48-8570-0a0207dc1361",
+      "name": "Weekly: Master Rescan",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -40,
+        180
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "weeksInterval": 1,
+              "triggerAtDay": [
+                0
+              ],
+              "triggerAtHour": 4,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "d545570a-0ee7-42b8-bcce-d0ffae1bb5d5",
+      "name": "Run Master Rescan Now",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        340
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "bf47cca0-03e3-4e69-9013-20f83d20e7f3",
+      "name": "Get Active Repos + Programs",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        260,
+        260
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  r.id AS repo_id,\n  r.full_name,\n  bp.id AS bounty_program_id,\n  bp.source_file_path AS old_source_file_path,\n  bp.source_content_hash AS old_source_content_hash\nFROM repos r\nJOIN bounty_programs bp ON bp.repo_id = r.id\nWHERE r.status = 'active' AND bp.is_active = true;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "yltczcSUFFbewirk",
+          "name": "Supabase Bounty DB"
+        }
+      }
+    },
+    {
+      "id": "c200844d-6f0b-498e-ab5c-b9e0f40ce50c",
+      "name": "Summarize Rescan Run",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        500,
+        100
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const sqlLit = (v) => {\n  if (v === null || v === undefined) return 'NULL';\n  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'NULL';\n  if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';\n  if (Array.isArray(v)) {\n    return `ARRAY[${v.map((x) => sqlLit(String(x))).join(',')}]::text[]`;\n  }\n  // n8n/node-pg treats $123 as a bind placeholder even inside quotes.\n  const s = String(v).replace(/\\0/g, '').replace(/'/g, \"''\").replace(/\\$(\\d)/g, \"' || chr(36) || '$1\");\n  return `'${s}'`;\n};\n\nconst count = $input.all().length;\nconst sql = `INSERT INTO scan_runs (run_type, started_at, finished_at, repos_discovered, repos_updated, status) VALUES ('master_rescan', now(), now(), 0, ${sqlLit(count)}, 'success');`;\nreturn [{ json: { sql } }];"
+      }
+    },
+    {
+      "id": "e0f1a828-289d-4995-9506-b891732b6170",
+      "name": "Log Rescan Scan Run",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        740,
+        100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "yltczcSUFFbewirk",
+          "name": "Supabase Bounty DB"
+        }
+      }
+    },
+    {
+      "id": "15da4f66-2fa1-4120-a5a2-ff182064da10",
+      "name": "Re-Fetch & Parse Bounty Details",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        500,
+        260
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const sqlLit = (v) => {\n  if (v === null || v === undefined) return 'NULL';\n  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'NULL';\n  if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';\n  if (Array.isArray(v)) {\n    return `ARRAY[${v.map((x) => sqlLit(String(x))).join(',')}]::text[]`;\n  }\n  // n8n/node-pg treats $123 as a bind placeholder even inside quotes.\n  const s = String(v).replace(/\\0/g, '').replace(/'/g, \"''\").replace(/\\$(\\d)/g, \"' || chr(36) || '$1\");\n  return `'${s}'`;\n};\n\nconst buildPrompt = (rawContent) => `You are extracting structured bug bounty program details from a GitHub repository's security/README file. Read the text below and respond with ONLY a single JSON object (no markdown fences, no commentary) matching exactly this shape:\n{\n  \"platform\": \"immunefi\" | \"code4rena\" | \"sherlock\" | \"cantina\" | \"hackenproof\" | \"hats_finance\" | \"native\" | \"unknown\",\n  \"program_url\": string or null,\n  \"title\": string or null,\n  \"summary\": string or null,\n  \"scope_summary\": string or null,\n  \"contact\": string or null,\n  \"currency\": string,\n  \"min_reward_usd\": number or null,\n  \"max_reward_usd\": number or null,\n  \"kyc_required\": boolean or null,\n  \"tiers\": [ { \"severity\": string, \"reward_min\": number or null, \"reward_max\": number or null, \"currency\": string, \"notes\": string or null } ],\n  \"confidence\": number\n}\nIf the file does not actually describe a bug bounty program, set \"confidence\" to 0 and leave the other fields null / empty array.\n\nFILE CONTENT:\n\\\"\\\"\\\"\n${rawContent.slice(0, 12000)}\n\\\"\\\"\\\"`;\n\nconst callLocalLlm = async (prompt) => {\n  const llmResponse = await this.helpers.httpRequest({\n    method: 'POST',\n    url: 'http://172.18.0.1:11434/v1/chat/completions',\n    headers: { 'Content-Type': 'application/json' },\n    body: {\n      model: $env.N8N_INSTANCE_AI_MODEL || 'qwen3:14b',\n      messages: [\n        { role: 'system', content: 'You extract structured data and reply with strict JSON only.' },\n        { role: 'user', content: prompt },\n      ],\n      temperature: 0,\n      stream: false,\n    },\n    json: true,\n    timeout: 120000,\n  });\n  const text = llmResponse && llmResponse.choices && llmResponse.choices[0] && llmResponse.choices[0].message\n    ? llmResponse.choices[0].message.content || ''\n    : '';\n  const jsonMatch = text.match(/\\{[\\s\\S]*\\}/);\n  return JSON.parse(jsonMatch ? jsonMatch[0] : text);\n};\n\nconst item = $input.item.json;\nconst githubToken = $env.GITHUB_TOKEN;\nif (!githubToken) {\n  throw new Error('GITHUB_TOKEN env var is not set on the n8n container - see README.');\n}\n\nconst getFileContent = async (fullName, path) => {\n  try {\n    const res = await this.helpers.httpRequest({\n      method: 'GET',\n      url: `https://api.github.com/repos/${fullName}/contents/${path}`,\n      headers: {\n        Accept: 'application/vnd.github+json',\n        Authorization: `Bearer ${githubToken}`,\n        'User-Agent': 'n8n-web3-bounty-scanner',\n      },\n      json: true,\n    });\n    if (res && res.content && res.encoding === 'base64') {\n      return Buffer.from(res.content, 'base64').toString('utf8');\n    }\n  } catch (err) {\n    // 404 or similar - fall through and try the next candidate path\n  }\n  return null;\n};\n\nconst candidatePaths = [item.old_source_file_path, 'SECURITY.md', '.github/SECURITY.md', 'README.md'].filter(Boolean);\n\nlet sourceFilePath = null;\nlet rawContent = null;\nfor (const path of [...new Set(candidatePaths)]) {\n  const content = await getFileContent(item.full_name, path);\n  if (content) {\n    sourceFilePath = path;\n    rawContent = content;\n    break;\n  }\n}\n\nconst crypto = require('crypto');\nconst newHash = rawContent ? crypto.createHash('sha256').update(rawContent).digest('hex') : null;\nconst changed = newHash !== item.old_source_content_hash;\n\nlet parsed = null;\nlet parseError = null;\n\nif (changed && rawContent) {\n  try {\n    parsed = await callLocalLlm(buildPrompt(rawContent));\n  } catch (err) {\n    parseError = err.message || String(err);\n  }\n}\n\nconst needsReview = changed && (!rawContent || !parsed || typeof parsed.confidence !== 'number' || parsed.confidence < 0.4);\n\nconst ALLOWED_PLATFORMS = new Set(['immunefi', 'code4rena', 'sherlock', 'cantina', 'hackenproof', 'hats_finance', 'native', 'unknown']);\nconst normalizePlatform = (p) => {\n  const v = typeof p === 'string' ? p.trim().toLowerCase().replace(/[\\s-]+/g, '_') : '';\n  return ALLOWED_PLATFORMS.has(v) ? v : 'unknown';\n};\n\nreturn {\n  json: {\n    repo_id: item.repo_id,\n    bounty_program_id: item.bounty_program_id,\n    full_name: item.full_name,\n    source_file_path: sourceFilePath,\n    raw_content: rawContent,\n    source_content_hash: newHash,\n    old_source_content_hash: item.old_source_content_hash,\n    changed,\n    platform: parsed ? normalizePlatform(parsed.platform) : null,\n    program_url: parsed ? parsed.program_url != null ? parsed.program_url : null : null,\n    title: parsed ? parsed.title != null ? parsed.title : null : null,\n    summary: parsed ? parsed.summary != null ? parsed.summary : null : null,\n    scope_summary: parsed ? parsed.scope_summary != null ? parsed.scope_summary : null : null,\n    contact: parsed ? parsed.contact != null ? parsed.contact : null : null,\n    currency: (parsed && parsed.currency) || 'USD',\n    min_reward_usd: parsed && parsed.min_reward_usd != null ? parsed.min_reward_usd : null,\n    max_reward_usd: parsed && parsed.max_reward_usd != null ? parsed.max_reward_usd : null,\n    kyc_required: parsed && parsed.kyc_required != null ? parsed.kyc_required : null,\n    tiers: parsed && Array.isArray(parsed.tiers) ? parsed.tiers : [],\n    parse_confidence: parsed && typeof parsed.confidence === 'number' ? parsed.confidence : null,\n    needs_review: needsReview,\n    parse_error: parseError,\n  },\n};"
+      }
+    },
+    {
+      "id": "05f9dd2f-b47e-4642-99e1-1d8a0f886482",
+      "name": "Content Changed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        740,
+        260
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.changed }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "38da144b-b830-4901-8b1b-81af7c3dc4f4",
+      "name": "Build Update Bounty Program SQL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        980,
+        180
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const sqlLit = (v) => {\n  if (v === null || v === undefined) return 'NULL';\n  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'NULL';\n  if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';\n  if (Array.isArray(v)) {\n    return `ARRAY[${v.map((x) => sqlLit(String(x))).join(',')}]::text[]`;\n  }\n  // n8n/node-pg treats $123 as a bind placeholder even inside quotes.\n  const s = String(v).replace(/\\0/g, '').replace(/'/g, \"''\").replace(/\\$(\\d)/g, \"' || chr(36) || '$1\");\n  return `'${s}'`;\n};\n\nconst s = $json;\nconst sql = `\nUPDATE bounty_programs SET\n  platform = ${sqlLit(s.platform)} ,\n  program_url = ${sqlLit(s.program_url)},\n  source_file_path = ${sqlLit(s.source_file_path)},\n  source_content_hash = ${sqlLit(s.source_content_hash)},\n  title = ${sqlLit(s.title)},\n  summary = ${sqlLit(s.summary)},\n  scope_summary = ${sqlLit(s.scope_summary)},\n  contact = ${sqlLit(s.contact)},\n  currency = ${sqlLit(s.currency)},\n  min_reward_usd = ${sqlLit(s.min_reward_usd)},\n  max_reward_usd = ${sqlLit(s.max_reward_usd)},\n  kyc_required = ${sqlLit(s.kyc_required)},\n  parse_confidence = ${sqlLit(s.parse_confidence)},\n  needs_review = ${sqlLit(s.needs_review)},\n  raw_content = ${sqlLit(s.raw_content)},\n  last_verified_at = now(),\n  last_updated_at = now()\nWHERE id = ${sqlLit(s.bounty_program_id)}\nRETURNING id AS bounty_program_id;`;\n\nreturn { json: { sql } };"
+      }
+    },
+    {
+      "id": "1d3d1f8c-afe0-428b-b8b8-c858a4338583",
+      "name": "Update Bounty Program",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1220,
+        180
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "yltczcSUFFbewirk",
+          "name": "Supabase Bounty DB"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "0bb2defe-7116-41c8-b980-555c88de8ca3",
+      "name": "Build Delete Old Tiers SQL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1460,
+        180
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const sqlLit = (v) => {\n  if (v === null || v === undefined) return 'NULL';\n  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'NULL';\n  if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';\n  if (Array.isArray(v)) {\n    return `ARRAY[${v.map((x) => sqlLit(String(x))).join(',')}]::text[]`;\n  }\n  // n8n/node-pg treats $123 as a bind placeholder even inside quotes.\n  const s = String(v).replace(/\\0/g, '').replace(/'/g, \"''\").replace(/\\$(\\d)/g, \"' || chr(36) || '$1\");\n  return `'${s}'`;\n};\n\nconst bountyProgramId = $json.bounty_program_id;\n// Wrapped in a CTE so the statement always returns exactly one row,\n// regardless of how many (including zero) tier rows existed to delete.\nconst sql = `WITH deleted AS (\n  DELETE FROM bounty_reward_tiers WHERE bounty_program_id = ${sqlLit(bountyProgramId)} RETURNING 1\n)\nSELECT ${sqlLit(bountyProgramId)}::uuid AS bounty_program_id;`;\n\nreturn { json: { sql } };"
+      }
+    },
+    {
+      "id": "f75c7946-0b7a-4386-ad4e-a11ca2273ce9",
+      "name": "Delete Old Reward Tiers",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1700,
+        180
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "yltczcSUFFbewirk",
+          "name": "Supabase Bounty DB"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "c550f690-af68-463f-bde6-3e27185d4c10",
+      "name": "Prepare New Reward Tiers",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1940,
+        100
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "return {\n  json: {\n    bounty_program_id: $json.bounty_program_id,\n    tiers: $('Re-Fetch & Parse Bounty Details').item.json.tiers || [],\n  },\n};"
+      }
+    },
+    {
+      "id": "df8ba405-c042-45a6-afd5-3da1c7a5fe01",
+      "name": "Split Out New Reward Tiers",
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [
+        2180,
+        100
+      ],
+      "parameters": {
+        "fieldToSplitOut": "tiers",
+        "options": {
+          "destinationFieldName": "tier"
+        }
+      },
+      "disabled": true
+    },
+    {
+      "id": "ffbe4324-9f1b-4e24-8633-7ce1c99b9192",
+      "name": "Build Reward Tier SQL (Rescan)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2420,
+        100
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const sqlLit = (v) => {\n  if (v === null || v === undefined) return 'NULL';\n  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'NULL';\n  if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';\n  if (Array.isArray(v)) {\n    return `ARRAY[${v.map((x) => sqlLit(String(x))).join(',')}]::text[]`;\n  }\n  // n8n/node-pg treats $123 as a bind placeholder even inside quotes.\n  const s = String(v).replace(/\\0/g, '').replace(/'/g, \"''\").replace(/\\$(\\d)/g, \"' || chr(36) || '$1\");\n  return `'${s}'`;\n};\n\nconst bountyProgramId = $json.bounty_program_id;\nconst rawTiers = $json.tiers || ($json.tier ? [$json.tier] : []);\nconst tiers = (Array.isArray(rawTiers) ? rawTiers : []).filter(\n  (t) => t && (t.severity || t.reward_min != null || t.reward_max != null)\n);\n\n// Always return one row so an empty tier list cannot stall the workflow\n// the way Split Out does on an empty array.\nif (!bountyProgramId || !tiers.length) {\n  return { json: { sql: 'SELECT 0 AS inserted_tiers;' } };\n}\n\nconst values = tiers.map((t) =>\n  `(${sqlLit(bountyProgramId)}, ${sqlLit(t.severity || 'unspecified')}, ${sqlLit(t.reward_min != null ? t.reward_min : null)}, ${sqlLit(t.reward_max != null ? t.reward_max : null)}, ${sqlLit(t.currency || 'USD')}, ${sqlLit(t.notes != null ? t.notes : null)})`\n).join(',\\n');\n\nconst sql = `INSERT INTO bounty_reward_tiers (bounty_program_id, severity, reward_min, reward_max, currency, notes)\nVALUES ${values}\nRETURNING id;`;\n\nreturn { json: { sql } };"
+      }
+    },
+    {
+      "id": "5815e7e5-f19b-45ff-8001-6185507c3d45",
+      "name": "Insert Reward Tier (Rescan)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2660,
+        100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "yltczcSUFFbewirk",
+          "name": "Supabase Bounty DB"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "b2c1c0ff-2c5d-462b-b05f-f90e0a4459ef",
+      "name": "Build History SQL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1940,
+        260
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const sqlLit = (v) => {\n  if (v === null || v === undefined) return 'NULL';\n  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'NULL';\n  if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';\n  if (Array.isArray(v)) {\n    return `ARRAY[${v.map((x) => sqlLit(String(x))).join(',')}]::text[]`;\n  }\n  // n8n/node-pg treats $123 as a bind placeholder even inside quotes.\n  const s = String(v).replace(/\\0/g, '').replace(/'/g, \"''\").replace(/\\$(\\d)/g, \"' || chr(36) || '$1\");\n  return `'${s}'`;\n};\n\nconst src = $('Re-Fetch & Parse Bounty Details').item.json;\nconst bountyProgramId = $json.bounty_program_id;\n\nconst sql = `INSERT INTO bounty_program_history (bounty_program_id, previous_hash, new_hash, diff_summary, raw_snapshot)\nVALUES (${sqlLit(bountyProgramId)}, ${sqlLit(src.old_source_content_hash)}, ${sqlLit(src.source_content_hash)}, ${sqlLit('Content changed at ' + (src.source_file_path || 'unknown path'))}, ${sqlLit(src.raw_content)})\nRETURNING id;`;\n\nreturn { json: { sql } };"
+      }
+    },
+    {
+      "id": "5acb8470-3af3-48d6-953b-0525397bc97d",
+      "name": "Insert Bounty Program History",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2180,
+        260
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "yltczcSUFFbewirk",
+          "name": "Supabase Bounty DB"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "abcc47e9-f620-4ccc-9449-90ab0cd845ef",
+      "name": "Build Verify-Only SQL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        980,
+        420
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const sqlLit = (v) => {\n  if (v === null || v === undefined) return 'NULL';\n  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'NULL';\n  if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';\n  if (Array.isArray(v)) {\n    return `ARRAY[${v.map((x) => sqlLit(String(x))).join(',')}]::text[]`;\n  }\n  // n8n/node-pg treats $123 as a bind placeholder even inside quotes.\n  const s = String(v).replace(/\\0/g, '').replace(/'/g, \"''\").replace(/\\$(\\d)/g, \"' || chr(36) || '$1\");\n  return `'${s}'`;\n};\n\nconst sql = `UPDATE bounty_programs SET last_verified_at = now() WHERE id = ${sqlLit($json.bounty_program_id)} RETURNING id;`;\nreturn { json: { sql } };"
+      }
+    },
+    {
+      "id": "b9c6de7a-037d-41d6-a6bf-0cbfdcaf76f4",
+      "name": "Update Verify-Only",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1220,
+        420
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "yltczcSUFFbewirk",
+          "name": "Supabase Bounty DB"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "a39e9417-3a94-436a-b2cb-6ec4d96e945f",
+      "name": "Build Repo Last-Scanned SQL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2420,
+        340
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const sqlLit = (v) => {\n  if (v === null || v === undefined) return 'NULL';\n  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'NULL';\n  if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';\n  if (Array.isArray(v)) {\n    return `ARRAY[${v.map((x) => sqlLit(String(x))).join(',')}]::text[]`;\n  }\n  // n8n/node-pg treats $123 as a bind placeholder even inside quotes.\n  const s = String(v).replace(/\\0/g, '').replace(/'/g, \"''\").replace(/\\$(\\d)/g, \"' || chr(36) || '$1\");\n  return `'${s}'`;\n};\n\nconst repoId = $('Re-Fetch & Parse Bounty Details').item.json.repo_id;\nconst sql = `UPDATE repos SET last_scanned_at = now(), last_checked_at = now() WHERE id = ${sqlLit(repoId)} RETURNING id;`;\nreturn { json: { sql } };"
+      }
+    },
+    {
+      "id": "867023c9-c46e-4b02-acd3-0cb62434ab35",
+      "name": "Update Repo Last Scanned At",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2660,
+        340
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "yltczcSUFFbewirk",
+          "name": "Supabase Bounty DB"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "1fc2821a-752f-47cd-8f83-9b6df3eb27f8",
+      "name": "Build GitHub Search Queries",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        -420
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Discovery query matrix. Bounty-first: scan GitHub for bug bounties, then\n// the prefilter + Text Classifier keep only web3 programs with an *active* bounty.\n//\n// Two native HTTP nodes consume these items:\n//   search_kind = repositories -> GitHub Repo Search\n//   search_kind = code         -> GitHub Code Search (SECURITY.md etc.)\n//\n// Repo search: 30 req/min, full repo objects (topics/stars/language).\n// Code search: 10 req/min, sees file contents that never appear in the README.\n\nconst STAR_SHARDS_WIDE = ['stars:>=500', 'stars:100..499', 'stars:20..99', 'stars:1..19'];\nconst STAR_SHARDS_NARROW = ['stars:>=50', 'stars:1..49'];\n\nconst PLATFORMS = [\n  { needle: 'immunefi', name: 'immunefi' },\n  { needle: 'code4rena', name: 'code4rena' },\n  { needle: '\"sherlock.xyz\"', name: 'sherlock' },\n  { needle: '\"cantina.xyz\"', name: 'cantina' },\n  { needle: 'hackenproof', name: 'hackenproof' },\n  { needle: '\"hats.finance\"', name: 'hats_finance' },\n];\n\n// Tight web3 topics used ONLY together with bounty wording — never as a\n// topic-only sweep (that was matching security tooling / random web3 repos).\nconst WEB3_TOPICS = [\n  'blockchain', 'crypto', 'cryptocurrency', 'eth', 'ethereum', 'evm',\n  'solidity', 'smart-contracts', 'defi', 'web3', 'solana', 'bitcoin',\n];\n\nconst queries = [];\nconst add = (kind, q, source) => {\n  queries.push({\n    search_kind: kind,\n    q: `${q} fork:false archived:false`,\n    discovery_source: source,\n    bounty_evidenced: true,\n  });\n};\n\nfor (const p of PLATFORMS) {\n  for (const shard of STAR_SHARDS_NARROW) {\n    add('repositories', `${p.needle} in:readme ${shard}`, `platform:${p.name}`);\n  }\n}\n\nfor (const shard of STAR_SHARDS_WIDE) {\n  add('repositories', `\"bug bounty\" in:readme ${shard}`, 'broad:bug-bounty-readme');\n  add('repositories', `\"bug bounty program\" in:readme ${shard}`, 'broad:bug-bounty-program');\n}\n\nfor (const shard of STAR_SHARDS_NARROW) {\n  add('repositories', `\"bug bounty\" in:description ${shard}`, 'broad:bug-bounty-description');\n  add('repositories', `topic:bug-bounty ${shard}`, 'broad:topic-bug-bounty');\n  add('repositories', `\"security bounty\" in:readme ${shard}`, 'broad:security-bounty');\n}\n\nfor (const t of WEB3_TOPICS) {\n  add('repositories', `topic:${t} \"bug bounty\"`, `web3-bounty-topic:${t}`);\n}\n\n// File-content searches: catch programs documented only in SECURITY.md.\nadd('code', 'filename:SECURITY.md \"bug bounty\"', 'code:security-md-bug-bounty');\nadd('code', 'filename:SECURITY.md \"bounty program\"', 'code:security-md-bounty-program');\nadd('code', 'filename:SECURITY.md immunefi', 'code:security-md-immunefi');\nadd('code', 'path:.github/SECURITY.md \"bug bounty\"', 'code:github-security-md');\n\nreturn queries.map((json) => ({ json }));"
+      }
+    },
+    {
+      "id": "39774256-9210-4c6e-a757-53c44d0282d0",
+      "name": "GitHub Repo Search",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        640,
+        -420
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "https://api.github.com/search/repositories",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "githubApi",
+        "sendQuery": true,
+        "specifyQuery": "keypair",
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "q",
+              "value": "={{ $json.q }}"
+            },
+            {
+              "name": "per_page",
+              "value": "100"
+            },
+            {
+              "name": "sort",
+              "value": "updated"
+            },
+            {
+              "name": "page",
+              "value": "1"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/vnd.github+json"
+            },
+            {
+              "name": "X-GitHub-Api-Version",
+              "value": "2022-11-28"
+            }
+          ]
+        },
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 2200
+            }
+          },
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          },
+          "pagination": {
+            "pagination": {
+              "paginationMode": "updateAParameterInEachRequest",
+              "parameters": {
+                "parameters": [
+                  {
+                    "type": "qs",
+                    "name": "page",
+                    "value": "={{ $pageCount + 1 }}"
+                  }
+                ]
+              },
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ !$response.body.items || $response.body.items.length < 100 }}",
+              "limitPagesFetched": true,
+              "maxRequests": 4,
+              "requestInterval": 2200
+            }
+          }
+        }
+      },
+      "credentials": {
+        "githubApi": {
+          "id": "0PPW2xZ5R7IXVG5y",
+          "name": "GitHub - Bounty Scanner"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "3d8fc9b6-f87b-450c-8e6e-2b75474cf304",
+      "name": "Normalize Search Results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        840,
+        -420
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Flatten paginated GitHub search responses (repo search AND code search)\n// into one item per repository. A rate-limited/rejected query comes back as\n// a body with no `items` array; Split Out would abort the whole run on that.\nconst queryItems = $('Build GitHub Search Queries').all();\n\nconst queryForPage = (item) => {\n  const pi = item.pairedItem;\n  let idx = null;\n  if (typeof pi === 'number') idx = pi;\n  else if (pi && typeof pi.item === 'number') idx = pi.item;\n  else if (Array.isArray(pi) && pi.length && pi[0] && typeof pi[0].item === 'number') idx = pi[0].item;\n  return idx !== null && queryItems[idx] ? queryItems[idx].json : null;\n};\n\nconst flattenRepo = (repo, query, extra) => {\n  if (!repo || !repo.id) return null;\n  return {\n    json: {\n      github_id: repo.id,\n      full_name: repo.full_name,\n      html_url: repo.html_url,\n      description: repo.description || null,\n      primary_language: repo.language || null,\n      topics: Array.isArray(repo.topics) ? repo.topics : [],\n      stargazers_count: repo.stargazers_count || 0,\n      is_archived: !!repo.archived,\n      is_fork: !!repo.fork,\n      pushed_at: repo.pushed_at || null,\n      discovery_source: (query && query.discovery_source) || 'unknown',\n      bounty_evidenced: !query || query.bounty_evidenced !== false,\n      matched_file_path: extra && extra.path ? extra.path : null,\n    },\n  };\n};\n\nconst candidates = [];\nlet rateLimited = 0;\nlet failedPages = 0;\n\nfor (const item of $input.all()) {\n  const body = item.json || {};\n  const query = queryForPage(item) || {};\n  if (!Array.isArray(body.items)) {\n    if (/rate limit|abuse/i.test(String(body.message || ''))) rateLimited++;\n    else failedPages++;\n    continue;\n  }\n  for (const hit of body.items) {\n    if (query.search_kind === 'code') {\n      const row = flattenRepo(hit.repository, query, { path: hit.path || null });\n      if (row) candidates.push(row);\n    } else {\n      const row = flattenRepo(hit, query, null);\n      if (row) candidates.push(row);\n    }\n  }\n}\n\nconsole.log(`[search] ${queryItems.length} queries -> ${candidates.length} raw hits (${rateLimited} rate-limited pages, ${failedPages} other failed pages)`);\n\nif (!candidates.length) {\n  throw new Error(\n    `GitHub search returned no repositories at all across ${queryItems.length} queries ` +\n    `(${rateLimited} rate-limited pages, ${failedPages} other failed pages). ` +\n    `Check the GitHub credential and the current search rate-limit budget.`\n  );\n}\n\nreturn candidates;"
+      }
+    },
+    {
+      "id": "fc7db4e6-d3e1-4e66-92f2-0ad6f9c0b165",
+      "name": "Remove Duplicate Repos",
+      "type": "n8n-nodes-base.removeDuplicates",
+      "typeVersion": 2,
+      "position": [
+        1040,
+        -420
+      ],
+      "parameters": {
+        "operation": "removeDuplicateInputItems",
+        "compare": "selectedFields",
+        "fieldsToCompare": "github_id",
+        "options": {}
+      }
+    },
+    {
+      "id": "7aabf5a1-b793-4ed1-abea-cc575f49504e",
+      "name": "Prefilter Web3 Candidates",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1240,
+        -420
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Deterministic screen before any LLM call. Drops big-vendor bounty programs\n// (Microsoft, Cloudflare, …), bounty *lists*, AI/scanner tooling topics, and\n// anything with no web3 signal. Everything that remains is reviewed by the\n// Text Classifier — there is no per-run cap.\n\nconst WEB3_PATTERN = /(blockchain|cryptocurrenc|\\bcrypto\\b|web3|ethereum|\\beth\\b|solidity|smart[ -]?contract|\\bdefi\\b|\\bdao\\b|\\bnft|\\bevm\\b|bitcoin|\\bbtc\\b|solana|polkadot|substrate|cosmos[ -]?sdk|tendermint|zero[ -]?knowledge|zk[ -]?(snark|stark|rollup|evm|vm)|rollup|layer[ -]?2|\\bl2\\b|cross[ -]?chain|on[ -]?chain|dapp|erc[ -]?(20|721|1155)|bep[ -]?20|uniswap|aave|chainlink|makerdao|starknet|arbitrum|optimism|avalanche|aptos|tron|\\bxrp\\b|monero|zcash|\\bdex\\b|\\bamm\\b|liquidity pool|tokenomics|stablecoin|mainnet|testnet|proof[ -]of[ -](work|stake)|multisig|merkle|decentraliz|hardhat|foundry|truffle|ethers\\.js|web3\\.js|metamask|wagmi|viem)/i;\n\nconst WEB3_LANGUAGES = new Set(['solidity', 'move', 'cairo', 'vyper', 'huff', 'clarity', 'michelson', 'ride', 'fe']);\n\nconst TOPIC_DENYLIST = new Set([\n  'formal-verification', 'llm', 'llms', 'multi-agent', 'pre-audit', 'rag',\n  'static-analysis', 'vulnerability-detection', 'machine-learning', 'deep-learning',\n]);\n\nconst ORG_DENYLIST = new Set([\n  'microsoft', 'google', 'googleapis', 'googlechrome', 'cloudflare', 'aws',\n  'amazon', 'adobe', 'apple', 'facebook', 'meta', 'netflix', 'intel', 'nvidia',\n  'oracle', 'ibm', 'sap', 'vmware', 'redhat', 'canonical', 'mozilla', 'gitlab',\n  'github', 'atlassian', 'zendesk', 'shopify', 'stripe', 'twilio', 'cisco',\n  'dell', 'samsung', 'huawei', 'alibaba', 'tencent', 'baidu', 'bytedance',\n  'uber', 'airbnb', 'spotify', 'dropbox', 'slackhq', 'zoom', 'salesforce',\n  'paypal', 'ebay', 'walmart', 'sony', 'disney', 'yahoo', 'linkedin',\n  'twitter', 'tiktok', 'reddit', 'discord', 'wordpress', 'automattic',\n  'drupal', 'joomla', 'magento', 'php', 'nodejs', 'denoland', 'python',\n  'rust-lang', 'golang', 'openjdk', 'kubernetes', 'docker', 'hashicorp',\n  'elastic', 'grafana', 'prometheus', 'apache', 'eclipse', 'jetbrains',\n]);\n\nconst META_REPO_PATTERN = /(awesome|curated|list[ -]of|cheat[ -]?sheet|write[ -]?up|\\bctf\\b|interview|tutorial|course|roadmap|resources|methodology|payloads|recon|hunting|dorks)/i;\n\nconst knownRow = $('Get Known Repo IDs').first().json || {};\nconst knownList = Array.isArray(knownRow.known_ids)\n  ? knownRow.known_ids\n  : $('Get Known Repo IDs').all().map((i) => i.json && i.json.github_id);\nconst knownIds = new Set(knownList.filter((v) => v !== undefined && v !== null).map(String));\n\nconst scored = [];\nconst skipped = { known: 0, vendor: 0, meta: 0, denyTopic: 0, notWeb3: 0 };\n\nfor (const item of $input.all()) {\n  const c = item.json || {};\n  if (c.github_id === undefined || c.github_id === null) continue;\n  if (knownIds.has(String(c.github_id))) { skipped.known++; continue; }\n\n  const fullName = String(c.full_name || '');\n  const owner = fullName.split('/')[0].toLowerCase();\n  const name = fullName.split('/')[1] || '';\n  const description = String(c.description || '');\n  const topics = (c.topics || []).map((t) => String(t).toLowerCase());\n  const language = String(c.primary_language || '').toLowerCase();\n\n  if (ORG_DENYLIST.has(owner)) { skipped.vendor++; continue; }\n  if (META_REPO_PATTERN.test(name) || META_REPO_PATTERN.test(description)) { skipped.meta++; continue; }\n\n  const hasDenyTopic = topics.some((t) => TOPIC_DENYLIST.has(t));\n  const hasWeb3Topic = topics.some((t) => WEB3_PATTERN.test(t));\n  if (hasDenyTopic && !hasWeb3Topic) { skipped.denyTopic++; continue; }\n\n  let score = 0;\n  if (hasWeb3Topic) score += 4;\n  if (WEB3_PATTERN.test(description)) score += 3;\n  if (WEB3_PATTERN.test(fullName)) score += 2;\n  if (WEB3_LANGUAGES.has(language)) score += 5;\n  if (String(c.discovery_source || '').startsWith('platform:')) score += 6;\n  if (c.bounty_evidenced) score += 1;\n\n  if (score < 4) { skipped.notWeb3++; continue; }\n  scored.push({ ...c, web3_score: score });\n}\n\nscored.sort((a, b) => {\n  if (a.bounty_evidenced !== b.bounty_evidenced) return a.bounty_evidenced ? -1 : 1;\n  if (b.web3_score !== a.web3_score) return b.web3_score - a.web3_score;\n  return (b.stargazers_count || 0) - (a.stargazers_count || 0);\n});\n\nconsole.log(\n  `[prefilter] ${$input.all().length} unique repos -> ${scored.length} queued for screening ` +\n  `(skipped ${skipped.known} known, ${skipped.vendor} vendor, ${skipped.meta} list/writeup, ` +\n  `${skipped.denyTopic} deny-topic, ${skipped.notWeb3} no web3 signal)`\n);\n\nreturn scored.map((json) => ({ json }));"
+      }
+    },
+    {
+      "id": "0bb33cca-3aad-4e00-a879-0931fd578e87",
+      "name": "Fetch Bounty Docs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1460,
+        -420
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Fetch bounty docs only — no LLM. Screening/extraction are native AI nodes.\nconst item = $input.item.json;\n\nconst githubToken = $env.GITHUB_TOKEN;\nif (!githubToken) {\n  throw new Error('GITHUB_TOKEN env var is not set on the n8n container - see README.');\n}\n\nconst BOUNTY_PATTERN = /(bug bounty|bounty program|security bounty|vulnerability reward|reward program|immunefi|code4rena|sherlock\\.xyz|cantina\\.xyz|hackenproof|hats\\.finance|bugcrowd|hackerone)/i;\n\n// Explicit \"we do not currently have a bug bounty\" (e.g. tock/tock). Checked\n// even when the words \"bug bounty\" appear, so those repos never reach extract.\nconst NO_ACTIVE_BOUNTY = /(does\\s+not|do\\s+not|don't|dont|no longer)\\s+(currently\\s+)?(run|offer|have|operate)\\s+(a\\s+)?(paid\\s+)?(bug\\s+)?bounty|no\\s+(current(ly)?\\s+)?(paid\\s+)?(bug\\s+)?bounty(\\s+program)?(\\s+(at this time|currently|yet))?|bounty\\s+program\\s+(is\\s+)?(closed|paused|ended|inactive|not available)|(not|n't)\\s+(currently\\s+)?(running|offering|accepting)\\s+(a\\s+)?bounty|we\\s+do\\s+not\\s+currently\\s+(run|have|offer)/i;\n\nconst getFileContent = async (fullName, path) => {\n  try {\n    const res = await this.helpers.httpRequest({\n      method: 'GET',\n      url: `https://api.github.com/repos/${fullName}/contents/${path}`,\n      headers: {\n        Accept: 'application/vnd.github+json',\n        Authorization: `Bearer ${githubToken}`,\n        'User-Agent': 'n8n-web3-bounty-scanner',\n      },\n      json: true,\n    });\n    if (res && res.content && res.encoding === 'base64') {\n      return Buffer.from(res.content, 'base64').toString('utf8');\n    }\n  } catch (err) { /* 404 — try next path */ }\n  return null;\n};\n\nconst SECURITY_PATHS = [\n  item.matched_file_path,\n  'SECURITY.md',\n  '.github/SECURITY.md',\n  'docs/SECURITY.md',\n  'SECURITY.markdown',\n].filter(Boolean);\n\nlet securityDoc = null;\nlet securityPath = null;\nfor (const path of [...new Set(SECURITY_PATHS)]) {\n  const content = await getFileContent(item.full_name, path);\n  if (content) { securityDoc = content; securityPath = path; break; }\n}\n\nconst readmeDoc = await getFileContent(item.full_name, 'README.md');\n\nconst parts = [];\nif (securityDoc && BOUNTY_PATTERN.test(securityDoc)) parts.push({ path: securityPath, content: securityDoc });\nif (readmeDoc && BOUNTY_PATTERN.test(readmeDoc)) parts.push({ path: 'README.md', content: readmeDoc });\n\nlet sourceFilePath = null;\nlet rawContent = null;\nif (parts.length) {\n  sourceFilePath = parts.map((p) => p.path).join(' + ');\n  rawContent = parts.map((p) => `--- ${p.path} ---\\n${p.content.slice(0, 9000)}`).join('\\n\\n');\n} else if (securityDoc) {\n  sourceFilePath = securityPath;\n  rawContent = securityDoc;\n} else if (readmeDoc) {\n  sourceFilePath = 'README.md';\n  rawContent = readmeDoc;\n}\n\nconst mentionsBounty = !!rawContent && BOUNTY_PATTERN.test(rawContent);\nconst explicitNoBounty = !!rawContent && NO_ACTIVE_BOUNTY.test(rawContent);\nconst hasBountyDoc = mentionsBounty && !explicitNoBounty;\n\nconst crypto = require('crypto');\n\nlet screen_reason = null;\nif (!rawContent) screen_reason = 'No SECURITY.md or README.md could be fetched';\nelse if (explicitNoBounty) screen_reason = 'Document explicitly says there is no current bug bounty';\nelse if (!mentionsBounty) screen_reason = 'No bug-bounty wording in SECURITY.md or README.md';\n\nreturn {\n  json: {\n    ...item,\n    source_file_path: sourceFilePath,\n    raw_content: rawContent,\n    source_content_hash: rawContent ? crypto.createHash('sha256').update(rawContent).digest('hex') : null,\n    doc_excerpt: rawContent ? rawContent.slice(0, 5000) : '',\n    has_bounty_doc: hasBountyDoc,\n    screen_reason,\n  },\n};"
+      }
+    },
+    {
+      "id": "39378ddb-3543-4932-af69-a3a7c4fe597f",
+      "name": "Has Bounty Doc?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1660,
+        -420
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "77e09e8c-c4c2-462d-bd4c-94b9ef15438a",
+              "leftValue": "={{ $json.has_bounty_doc }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "e532ca8a-1ec8-44a3-9b69-0f3b339689c0",
+      "name": "Ollama Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOllama",
+      "typeVersion": 1,
+      "position": [
+        1900,
+        -180
+      ],
+      "parameters": {
+        "model": "={{ $env.N8N_INSTANCE_AI_MODEL || 'qwen3:14b' }}",
+        "options": {
+          "temperature": 0,
+          "think": false,
+          "numCtx": 8192,
+          "keepAlive": "30m"
+        }
+      },
+      "credentials": {
+        "ollamaApi": {
+          "id": "o4HCdfr0zBYKJPyi",
+          "name": "Ollama account"
+        }
+      }
+    },
+    {
+      "id": "42f93903-09a2-43dd-b757-dcd9a0e11d9f",
+      "name": "Screen Repo",
+      "type": "@n8n/n8n-nodes-langchain.textClassifier",
+      "typeVersion": 1.1,
+      "position": [
+        1880,
+        -420
+      ],
+      "parameters": {
+        "inputText": "=Repository: {{ $json.full_name }}\nDescription: {{ $json.description || 'none' }}\nTopics: {{ ($json.topics || []).join(', ') || 'none' }}\nPrimary language: {{ $json.primary_language || 'unknown' }}\nStars: {{ $json.stargazers_count }}\n\nDocument ({{ $json.source_file_path }}):\n{{ $json.doc_excerpt }}",
+        "categories": {
+          "categories": [
+            {
+              "category": "active_bounty",
+              "description": "A blockchain / cryptocurrency / smart-contract / web3 project whose document describes a bug bounty that is CURRENTLY available for THIS project (Immunefi, Code4rena, Sherlock, Cantina, HackenProof, Hats Finance, or a self-run paid program). Do not pick this if the text says there is no bounty at this time, it is planned/coming soon, or it only links to someone else's program."
+            },
+            {
+              "category": "no_bounty",
+              "description": "A web3 project, but there is no currently available bounty. Includes responsible disclosure only, 'we do not currently have a bug bounty', planned/coming soon, ended/paused programs, and passing mentions of the words bug bounty."
+            },
+            {
+              "category": "not_web3",
+              "description": "Not a blockchain/crypto/web3 project, even if it has a bounty. Includes Microsoft, Google, Cloudflare, Amazon, Docker, general web frameworks, machine-learning / LLM / RAG / multi-agent tooling, static-analysis and vulnerability-detection scanners, formal-verification tooling, and awesome-lists."
+            }
+          ]
+        },
+        "options": {
+          "multiClass": false,
+          "fallback": "other",
+          "batching": {
+            "batchSize": 1,
+            "delayBetweenBatches": 0
+          }
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "8da8255c-dfab-42f3-8d80-100b28a9bc43",
+      "name": "Extract Bounty Details",
+      "type": "@n8n/n8n-nodes-langchain.informationExtractor",
+      "typeVersion": 1.2,
+      "position": [
+        2120,
+        -520
+      ],
+      "parameters": {
+        "text": "={{ ($json.raw_content || '').slice(0, 10000) }}",
+        "schemaType": "manual",
+        "inputSchema": "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"platform\": {\n      \"type\": \"string\",\n      \"enum\": [\n        \"immunefi\",\n        \"code4rena\",\n        \"sherlock\",\n        \"cantina\",\n        \"hackenproof\",\n        \"hats_finance\",\n        \"native\",\n        \"unknown\"\n      ],\n      \"description\": \"Which platform hosts the bounty. Use 'native' when the project runs it itself, 'unknown' when not stated.\"\n    },\n    \"program_url\": {\n      \"type\": \"string\",\n      \"description\": \"Direct URL to the bounty program page, if one is linked.\"\n    },\n    \"title\": {\n      \"type\": \"string\",\n      \"description\": \"Name of the bounty program.\"\n    },\n    \"summary\": {\n      \"type\": \"string\",\n      \"description\": \"One or two sentences describing the program.\"\n    },\n    \"scope_summary\": {\n      \"type\": \"string\",\n      \"description\": \"What is in scope and out of scope (contracts, chains, assets).\"\n    },\n    \"contact\": {\n      \"type\": \"string\",\n      \"description\": \"Disclosure email or contact channel.\"\n    },\n    \"currency\": {\n      \"type\": \"string\",\n      \"description\": \"Currency rewards are denominated in, e.g. USD, USDC, ETH.\"\n    },\n    \"min_reward_usd\": {\n      \"type\": \"number\",\n      \"description\": \"Lowest reward in USD across all severities.\"\n    },\n    \"max_reward_usd\": {\n      \"type\": \"number\",\n      \"description\": \"Highest reward in USD across all severities.\"\n    },\n    \"kyc_required\": {\n      \"type\": \"boolean\",\n      \"description\": \"True only if the text says KYC is required to be paid.\"\n    },\n    \"confidence\": {\n      \"type\": \"number\",\n      \"description\": \"0 to 1. How certain you are that this text documents a real, currently available bug bounty for THIS project. Use below 0.3 if the text only mentions bounties in passing or refers to another project's program.\"\n    },\n    \"tiers\": {\n      \"type\": \"array\",\n      \"description\": \"One entry per severity level that has a stated reward. Empty array if no per-severity amounts are given.\",\n      \"items\": {\n        \"type\": \"object\",\n        \"properties\": {\n          \"severity\": {\n            \"type\": \"string\",\n            \"description\": \"Severity label exactly as written, e.g. critical, high, medium, low.\"\n          },\n          \"reward_min\": {\n            \"type\": \"number\",\n            \"description\": \"Minimum reward for this severity, as a number.\"\n          },\n          \"reward_max\": {\n            \"type\": \"number\",\n            \"description\": \"Maximum reward for this severity, as a number.\"\n          },\n          \"currency\": {\n            \"type\": \"string\",\n            \"description\": \"Currency for this tier.\"\n          },\n          \"notes\": {\n            \"type\": \"string\",\n            \"description\": \"Any caveat, e.g. capped at 10% of funds at risk.\"\n          }\n        },\n        \"required\": [\n          \"severity\"\n        ]\n      }\n    },\n    \"program_status\": {\n      \"type\": \"string\",\n      \"enum\": [\n        \"active\",\n        \"ended\",\n        \"paused\",\n        \"upcoming\"\n      ],\n      \"description\": \"Whether researchers can be paid NOW. ended = closed, expired, or contest/program end date in the past. paused = temporarily stopped. upcoming = planned/coming soon. active = currently paying.\"\n    },\n    \"ends_on\": {\n      \"type\": \"string\",\n      \"description\": \"Program or contest end/close/deadline date as YYYY-MM-DD if the text states one. Year-only like 2025 is allowed. Omit if none.\"\n    }\n  },\n  \"required\": [\n    \"platform\",\n    \"confidence\",\n    \"tiers\"\n  ]\n}",
+        "options": {
+          "systemPromptTemplate": "You extract bug bounty program details from a web3 project's security documentation.\nRules:\n- Only report what the text actually states. Never infer or invent amounts, URLs or contacts.\n- Reward amounts must be plain numbers with no currency symbols, commas or suffixes. Convert shorthand: $50k becomes 50000, 1.5M becomes 1500000.\n- If the text says there is no bug bounty, that one is planned or coming soon, or it only links to a different project's program, set confidence below 0.3 and leave tiers empty.\n- Leave a field out entirely rather than guessing at it.\n- If the text gives an end date, close date, contest deadline, or says the program/contest has ended or is paused, set program_status accordingly and put the date in ends_on (YYYY-MM-DD). A Code4rena/Sherlock contest whose dates are already in the past is ended, not active.",
+          "batching": {
+            "batchSize": 1,
+            "delayBetweenBatches": 0
+          }
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "5c6ea73b-12df-4c13-ade6-f1e233978a91",
+      "name": "Assemble Bounty Record",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2300,
+        -520
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const sqlLit = (v) => {\n  if (v === null || v === undefined) return 'NULL';\n  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'NULL';\n  if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';\n  if (Array.isArray(v)) {\n    return `ARRAY[${v.map((x) => sqlLit(String(x))).join(',')}]::text[]`;\n  }\n  // n8n/node-pg treats $123 as a bind placeholder even inside quotes.\n  const s = String(v).replace(/\\0/g, '').replace(/'/g, \"''\").replace(/\\$(\\d)/g, \"' || chr(36) || '$1\");\n  return `'${s}'`;\n};\n\nconst ALLOWED_PLATFORMS = new Set(['immunefi', 'code4rena', 'sherlock', 'cantina', 'hackenproof', 'hats_finance', 'native', 'unknown']);\nconst normalizePlatform = (p) => {\n  const v = typeof p === 'string' ? p.trim().toLowerCase().replace(/[\\s-]+/g, '_') : '';\n  return ALLOWED_PLATFORMS.has(v) ? v : 'unknown';\n};\n\nconst raw = $json || {};\n\n// The Information Extractor returns the parsed object under `output`; fall back\n// to the item root so this keeps working if that ever changes.\nconst ex = (raw.output && typeof raw.output === 'object') ? raw.output : raw;\n\n// Repo metadata lives upstream of the classifier branch, reached through n8n's\n// paired-item chain.\nlet src = null;\ntry { src = $('Fetch Bounty Docs').item.json; } catch (err) { src = null; }\nif (!src) {\n  try { src = $('Screen Repo').item.json; } catch (err) { src = null; }\n}\nif (!src || src.github_id === undefined || src.github_id === null) {\n  throw new Error('Could not resolve the source repository for this extraction');\n}\n\nconst num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);\nconst str = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);\n\nconst extractionFailed = !!raw.error || !ex || typeof ex !== 'object';\nconst confidence = (ex && typeof ex.confidence === 'number') ? ex.confidence : (extractionFailed ? 0 : 0.5);\n\nconst tiers = (ex && Array.isArray(ex.tiers) ? ex.tiers : [])\n  .filter((t) => t && (t.severity || t.reward_min != null || t.reward_max != null))\n  .map((t) => ({\n    severity: str(t.severity) || 'unspecified',\n    reward_min: num(t.reward_min),\n    reward_max: num(t.reward_max),\n    currency: str(t.currency) || 'USD',\n    notes: str(t.notes),\n  }));\n\nconst today = new Date().toISOString().slice(0, 10);\nconst parseEnd = (v) => {\n  if (v == null) return null;\n  const s = String(v).trim();\n  const ymd = s.match(/^(\\d{4})[-/](\\d{1,2})[-/](\\d{1,2})/);\n  if (ymd) return `${ymd[1]}-${ymd[2].padStart(2, '0')}-${ymd[3].padStart(2, '0')}`;\n  const y = s.match(/^(\\d{4})$/);\n  if (y) return `${y[1]}-12-31`;\n  return null;\n};\nconst programStatus = str(ex && ex.program_status) ? str(ex.program_status).toLowerCase() : '';\nconst endsOn = parseEnd(ex && (ex.ends_on || ex.ends_at || ex.end_date));\nconst inactiveReasons = [];\nif (['ended', 'closed', 'expired', 'inactive'].includes(programStatus)) {\n  inactiveReasons.push(endsOn ? `Program ended on ${endsOn}` : 'Program has ended');\n}\nif (programStatus === 'paused') inactiveReasons.push('Program is paused');\nif (['upcoming', 'planned'].includes(programStatus)) inactiveReasons.push('Program is not yet open');\nif (endsOn && endsOn < today) inactiveReasons.push(`Program ended on ${endsOn}`);\nconst isProgramActive = inactiveReasons.length === 0;\nconst inactiveReason = inactiveReasons[0] || null;\n\nconst insertRepoSql = `\nINSERT INTO repos (github_id, full_name, html_url, description, primary_language, topics, stargazers_count, is_archived, is_fork, status, rejection_reason, screened_at, discovery_source, discovered_at, last_scanned_at, last_checked_at)\nVALUES (${sqlLit(src.github_id)}, ${sqlLit(src.full_name)}, ${sqlLit(src.html_url)}, ${sqlLit(src.description)}, ${sqlLit(src.primary_language)}, ${sqlLit(src.topics || [])}, ${sqlLit(src.stargazers_count || 0)}, ${sqlLit(!!src.is_archived)}, ${sqlLit(!!src.is_fork)}, 'active', NULL, now(), ${sqlLit(src.discovery_source)}, now(), now(), now())\nON CONFLICT (github_id) DO UPDATE SET\n  status = 'active',\n  rejection_reason = NULL,\n  screened_at = now(),\n  last_scanned_at = now(),\n  last_checked_at = now(),\n  stargazers_count = EXCLUDED.stargazers_count\nRETURNING id AS repo_id;`;\n\nreturn {\n  json: {\n    ...src,\n    platform: normalizePlatform(ex && ex.platform),\n    program_url: str(ex && ex.program_url),\n    title: str(ex && ex.title),\n    summary: str(ex && ex.summary),\n    scope_summary: str(ex && ex.scope_summary),\n    contact: str(ex && ex.contact),\n    currency: str(ex && ex.currency) || 'USD',\n    min_reward_usd: num(ex && ex.min_reward_usd),\n    max_reward_usd: num(ex && ex.max_reward_usd),\n    kyc_required: (ex && typeof ex.kyc_required === 'boolean') ? ex.kyc_required : null,\n    tiers,\n    parse_confidence: confidence,\n    needs_review: extractionFailed || confidence < 0.5,\n    parse_error: extractionFailed\n      ? String((raw.error && (raw.error.message || raw.error)) || 'extraction produced no object')\n      : null,\n    ends_on: endsOn,\n    program_status: programStatus || null,\n    is_program_active: isProgramActive,\n    screen_category: isProgramActive ? null : 'no_bounty',\n    screen_reason: isProgramActive ? null : inactiveReason,\n    insert_repo_sql: insertRepoSql,\n  },\n};\n"
+      }
+    },
+    {
+      "id": "e0d350d5-1a62-42dc-a8ae-e55d2c15bef9",
+      "name": "Mark: No Bounty Doc",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        1900,
+        -1060
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": true,
+        "include": "all",
+        "assignments": {
+          "assignments": [
+            {
+              "id": "7c64d0a9-a494-433c-84b3-702b0ffaad36",
+              "name": "screen_category",
+              "value": "no_bounty_doc",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "574865c2-52bb-41a4-8218-221daf39f5ad",
+      "name": "Mark: No Active Bounty",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        2120,
+        -980
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": true,
+        "include": "all",
+        "assignments": {
+          "assignments": [
+            {
+              "id": "237007cf-d832-411e-99b5-8183c2846b52",
+              "name": "screen_category",
+              "value": "no_bounty",
+              "type": "string"
+            },
+            {
+              "id": "abca7df9-154f-4bbe-8c9c-552c9354455e",
+              "name": "screen_reason",
+              "value": "Document does not describe a currently available bug bounty",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "c300e752-05d5-47db-8024-10a6925b1571",
+      "name": "Mark: Not Web3",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        2120,
+        -880
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": true,
+        "include": "all",
+        "assignments": {
+          "assignments": [
+            {
+              "id": "16c99c40-f61e-4487-b591-347f2ccbb103",
+              "name": "screen_category",
+              "value": "not_web3",
+              "type": "string"
+            },
+            {
+              "id": "e21078e6-4cf8-4d0d-b9ba-d2fab459c574",
+              "name": "screen_reason",
+              "value": "Not a blockchain / crypto / web3 project",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "dfd90bce-dc67-4120-9c76-e18a07530248",
+      "name": "Mark: Unclear",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        2120,
+        -780
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": true,
+        "include": "all",
+        "assignments": {
+          "assignments": [
+            {
+              "id": "e2aa1f34-31cb-496b-903d-9da247e4f721",
+              "name": "screen_category",
+              "value": "unclear",
+              "type": "string"
+            },
+            {
+              "id": "69f6914a-fe2b-4c4c-a0f3-4cbf94bf0cb1",
+              "name": "screen_reason",
+              "value": "Classifier could not confidently categorise this repository",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "4e631607-7670-449a-a0e6-614b7809f3a0",
+      "name": "Build Rejection SQL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2360,
+        -880
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const sqlLit = (v) => {\n  if (v === null || v === undefined) return 'NULL';\n  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'NULL';\n  if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';\n  if (Array.isArray(v)) {\n    return `ARRAY[${v.map((x) => sqlLit(String(x))).join(',')}]::text[]`;\n  }\n  // n8n/node-pg treats $123 as a bind placeholder even inside quotes.\n  const s = String(v).replace(/\\0/g, '').replace(/'/g, \"''\").replace(/\\$(\\d)/g, \"' || chr(36) || '$1\");\n  return `'${s}'`;\n};\n\nconst src = $json || {};\nconst category = src.screen_category || 'unclear';\nconst reason = src.screen_reason || 'Rejected during screening';\n\n// Rejections are recorded as rows in `repos` rather than dropped, because\n// Get Known Repo IDs selects every row regardless of status - so the next\n// incremental run skips this repo instead of paying for the same document\n// fetch and LLM screen all over again.\n//\n// A repo that is already tracked as an active bounty is never downgraded here.\nconst sql = `\nINSERT INTO repos (github_id, full_name, html_url, description, primary_language, topics, stargazers_count, is_archived, is_fork, status, rejection_reason, screened_at, discovery_source, discovered_at, last_checked_at)\nVALUES (${sqlLit(src.github_id)}, ${sqlLit(src.full_name)}, ${sqlLit(src.html_url)}, ${sqlLit(src.description)}, ${sqlLit(src.primary_language)}, ${sqlLit(src.topics || [])}, ${sqlLit(src.stargazers_count || 0)}, ${sqlLit(!!src.is_archived)}, ${sqlLit(!!src.is_fork)}, 'rejected', ${sqlLit(category + ': ' + reason)}, now(), ${sqlLit(src.discovery_source)}, now(), now())\nON CONFLICT (github_id) DO UPDATE SET\n  status = CASE WHEN repos.status = 'active' THEN 'active' ELSE 'rejected' END,\n  rejection_reason = CASE WHEN repos.status = 'active' THEN repos.rejection_reason ELSE EXCLUDED.rejection_reason END,\n  screened_at = now(),\n  last_checked_at = now();`;\n\nreturn {\n  json: {\n    sql,\n    full_name: src.full_name,\n    screen_category: category,\n    screen_reason: reason,\n  },\n};\n"
+      }
+    },
+    {
+      "id": "8fb355fb-5693-4b55-b7b6-9ddbcb0003a0",
+      "name": "Record Rejected Repo",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2580,
+        -880
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "yltczcSUFFbewirk",
+          "name": "Supabase Bounty DB"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "5195ae55-0892-43ec-986b-d79d0c877744",
+      "name": "Run Discovery Now",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -260
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "88e04d90-5b44-46f4-8890-c57cfccbcd3b",
+      "name": "Search Kind",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        540,
+        -420
+      ],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "outputKey": "code",
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "1d8093a1-ae88-4fdc-8b67-27359dd27d81",
+                    "leftValue": "={{ $json.search_kind }}",
+                    "rightValue": "code",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              }
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra",
+          "renameFallbackOutput": "repositories"
+        }
+      }
+    },
+    {
+      "id": "4f4d6f97-3743-4e68-a5fb-9b0ee6d8dee1",
+      "name": "GitHub Code Search",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        760,
+        -260
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "https://api.github.com/search/code",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "githubApi",
+        "sendQuery": true,
+        "specifyQuery": "keypair",
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "q",
+              "value": "={{ $json.q }}"
+            },
+            {
+              "name": "per_page",
+              "value": "100"
+            },
+            {
+              "name": "sort",
+              "value": "updated"
+            },
+            {
+              "name": "page",
+              "value": "1"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/vnd.github+json"
+            },
+            {
+              "name": "X-GitHub-Api-Version",
+              "value": "2022-11-28"
+            }
+          ]
+        },
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 6500
+            }
+          },
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          },
+          "pagination": {
+            "pagination": {
+              "paginationMode": "updateAParameterInEachRequest",
+              "parameters": {
+                "parameters": [
+                  {
+                    "type": "qs",
+                    "name": "page",
+                    "value": "={{ $pageCount + 1 }}"
+                  }
+                ]
+              },
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ !$response.body.items || $response.body.items.length < 100 }}",
+              "limitPagesFetched": true,
+              "maxRequests": 2,
+              "requestInterval": 6500
+            }
+          }
+        }
+      },
+      "credentials": {
+        "githubApi": {
+          "id": "0PPW2xZ5R7IXVG5y",
+          "name": "GitHub - Bounty Scanner"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "6f32a828-69b6-413a-a353-5d35c7c17d63",
+      "name": "Merge Search Hits",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        960,
+        -420
+      ],
+      "parameters": {
+        "mode": "append",
+        "numberInputs": 2
+      }
+    },
+    {
+      "id": "c8f1e2a0-9b3d-4e7c-a1f0-5d6e7c8b9a01",
+      "name": "Program Still Active?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2420,
+        -520
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "prog-still-active",
+              "leftValue": "={{ $json.is_program_active }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Daily: Discover New Repos": {
+      "main": [
+        [
+          {
+            "node": "Get Known Repo IDs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Known Repo IDs": {
+      "main": [
+        [
+          {
+            "node": "Build GitHub Search Queries",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summarize Discovery Run": {
+      "main": [
+        [
+          {
+            "node": "Log Discovery Scan Run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Insert Repo": {
+      "main": [
+        [
+          {
+            "node": "Build Bounty Program SQL",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Build Bounty Program SQL": {
+      "main": [
+        [
+          {
+            "node": "Insert Bounty Program",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Insert Bounty Program": {
+      "main": [
+        [
+          {
+            "node": "Prepare Reward Tiers",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Prepare Reward Tiers": {
+      "main": [
+        [
+          {
+            "node": "Build Reward Tier SQL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Out Reward Tiers": {
+      "main": [
+        [
+          {
+            "node": "Build Reward Tier SQL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Reward Tier SQL": {
+      "main": [
+        [
+          {
+            "node": "Insert Reward Tier",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Weekly: Master Rescan": {
+      "main": [
+        [
+          {
+            "node": "Get Active Repos + Programs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Master Rescan Now": {
+      "main": [
+        [
+          {
+            "node": "Get Active Repos + Programs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Active Repos + Programs": {
+      "main": [
+        [
+          {
+            "node": "Summarize Rescan Run",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Re-Fetch & Parse Bounty Details",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summarize Rescan Run": {
+      "main": [
+        [
+          {
+            "node": "Log Rescan Scan Run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Re-Fetch & Parse Bounty Details": {
+      "main": [
+        [
+          {
+            "node": "Content Changed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Content Changed?": {
+      "main": [
+        [
+          {
+            "node": "Build Update Bounty Program SQL",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Verify-Only SQL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Update Bounty Program SQL": {
+      "main": [
+        [
+          {
+            "node": "Update Bounty Program",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Bounty Program": {
+      "main": [
+        [
+          {
+            "node": "Build Delete Old Tiers SQL",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Build Delete Old Tiers SQL": {
+      "main": [
+        [
+          {
+            "node": "Delete Old Reward Tiers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delete Old Reward Tiers": {
+      "main": [
+        [
+          {
+            "node": "Prepare New Reward Tiers",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Build History SQL",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Prepare New Reward Tiers": {
+      "main": [
+        [
+          {
+            "node": "Build Reward Tier SQL (Rescan)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Out New Reward Tiers": {
+      "main": [
+        [
+          {
+            "node": "Build Reward Tier SQL (Rescan)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Reward Tier SQL (Rescan)": {
+      "main": [
+        [
+          {
+            "node": "Insert Reward Tier (Rescan)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build History SQL": {
+      "main": [
+        [
+          {
+            "node": "Insert Bounty Program History",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Insert Bounty Program History": {
+      "main": [
+        [
+          {
+            "node": "Build Repo Last-Scanned SQL",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Build Verify-Only SQL": {
+      "main": [
+        [
+          {
+            "node": "Update Verify-Only",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Verify-Only": {
+      "main": [
+        [
+          {
+            "node": "Build Repo Last-Scanned SQL",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Build Repo Last-Scanned SQL": {
+      "main": [
+        [
+          {
+            "node": "Update Repo Last Scanned At",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Insert Reward Tier": {
+      "main": [
+        [],
+        []
+      ]
+    },
+    "Insert Reward Tier (Rescan)": {
+      "main": [
+        [],
+        []
+      ]
+    },
+    "Update Repo Last Scanned At": {
+      "main": [
+        [],
+        []
+      ]
+    },
+    "Build GitHub Search Queries": {
+      "main": [
+        [
+          {
+            "node": "Search Kind",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GitHub Repo Search": {
+      "main": [
+        [
+          {
+            "node": "Merge Search Hits",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Search Results": {
+      "main": [
+        [
+          {
+            "node": "Remove Duplicate Repos",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Remove Duplicate Repos": {
+      "main": [
+        [
+          {
+            "node": "Prefilter Web3 Candidates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prefilter Web3 Candidates": {
+      "main": [
+        [
+          {
+            "node": "Summarize Discovery Run",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Fetch Bounty Docs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Bounty Docs": {
+      "main": [
+        [
+          {
+            "node": "Has Bounty Doc?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Bounty Doc?": {
+      "main": [
+        [
+          {
+            "node": "Screen Repo",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark: No Bounty Doc",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Screen Repo": {
+      "main": [
+        [
+          {
+            "node": "Extract Bounty Details",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark: No Active Bounty",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark: Not Web3",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark: Unclear",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Bounty Details": {
+      "main": [
+        [
+          {
+            "node": "Assemble Bounty Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Assemble Bounty Record": {
+      "main": [
+        [
+          {
+            "node": "Program Still Active?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark: No Bounty Doc": {
+      "main": [
+        [
+          {
+            "node": "Build Rejection SQL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark: No Active Bounty": {
+      "main": [
+        [
+          {
+            "node": "Build Rejection SQL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark: Not Web3": {
+      "main": [
+        [
+          {
+            "node": "Build Rejection SQL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark: Unclear": {
+      "main": [
+        [
+          {
+            "node": "Build Rejection SQL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Rejection SQL": {
+      "main": [
+        [
+          {
+            "node": "Record Rejected Repo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Rejected Repo": {
+      "main": [
+        [],
+        []
+      ]
+    },
+    "Ollama Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Screen Repo",
+            "type": "ai_languageModel",
+            "index": 0
+          },
+          {
+            "node": "Extract Bounty Details",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Discovery Now": {
+      "main": [
+        [
+          {
+            "node": "Get Known Repo IDs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Search Kind": {
+      "main": [
+        [
+          {
+            "node": "GitHub Code Search",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "GitHub Repo Search",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GitHub Code Search": {
+      "main": [
+        [
+          {
+            "node": "Merge Search Hits",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Search Hits": {
+      "main": [
+        [
+          {
+            "node": "Normalize Search Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Program Still Active?": {
+      "main": [
+        [
+          {
+            "node": "Insert Repo",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Rejection SQL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
